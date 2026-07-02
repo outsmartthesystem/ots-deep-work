@@ -124,6 +124,20 @@ const SHEETS_WEBHOOK_URL = process.env.SHEETS_WEBHOOK_URL || '';
 // reach the CRM, tagged by campaign. No-ops if unset.
 const LEAD_WEBHOOK_URL = process.env.LEAD_WEBHOOK_URL || '';
 
+// GoHighLevel Inbound-Webhook trigger URLs for the nurture workflows. Each fires
+// a clean, GHL-friendly payload (email + name + a status `tag`) so a GHL workflow
+// can create/tag the contact, drop it on the pipeline, and run the sequence. Both
+// no-op if unset, so shipping this changes nothing until the URLs are configured.
+const GHL_START_HOOK = process.env.GHL_START_HOOK || '';
+const GHL_COMPLETE_HOOK = process.env.GHL_COMPLETE_HOOK || '';
+function fireWebhook(url, body) {
+  if (!url) return;
+  try {
+    fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(() => {}).catch((e) => console.error('GHL webhook error:', e && e.message));
+  } catch (e) { /* never block the interview */ }
+}
+
 // ─── SESSION TOKEN ──────────────────────────────────────────────────────────
 // A short HMAC bound to the sessionId, issued at /api/lead (interview start) and
 // required by /api/save-transcript. This closes the "unauthenticated email relay"
@@ -450,6 +464,17 @@ ${transcriptFormatted}
     }
   }
 
+  // ── 4. GoHighLevel completion trigger — tags the contact for the nurture. ──
+  fireWebhook(GHL_COMPLETE_HOOK, {
+    tag: partial ? 'fmi-completed-partial' : 'fmi-completed',
+    event: 'interview_complete',
+    firstName: parentName || '', email: parentEmail || '',
+    builderGap: builderGap, ageBand: ageBand, entryHook: entryHook, abHero: abHero,
+    blueprintTier: capturedTier || '', patternPicked: capturedPattern || '',
+    utmSource: utmSource, utmMedium: utmMedium, utmCampaign: utmCampaign,
+    partial: !!partial, date: dateStr,
+  });
+
   res.json({ success: true, results });
 });
 
@@ -495,6 +520,18 @@ app.post('/api/lead', async (req, res) => {
         }),
       }).then(() => console.log('Lead webhook sent for:', email))
         .catch((err) => console.error('Lead webhook error:', err.message));
+    }
+    // GoHighLevel start trigger — creates/tags the contact so the abandoner
+    // nurture can begin (and stop the moment `fmi-completed` is added).
+    {
+      const c = carry && typeof carry === 'object' ? carry : {};
+      const cap = (v) => (typeof v === 'string' ? v.slice(0, 200) : '');
+      fireWebhook(GHL_START_HOOK, {
+        tag: 'fmi-started', event: 'interview_start',
+        firstName: name || '', email: email,
+        builderGap: cap(c.builder_gap), ageBand: cap(c.age_band),
+        entryHook: cap(c.entry_hook), abHero: cap(c.ab_hero),
+      });
     }
     return res.json({ ok: true, t: token });
   } catch (err) {
