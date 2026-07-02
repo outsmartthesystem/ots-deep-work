@@ -5,10 +5,67 @@
 // <head> lives here in a same-origin file instead. index.html loads this right
 // after the async gtag.js loader. Measurement ID: G-4RW1Q6HN4M.
 
+var GA_ID = 'G-4RW1Q6HN4M';
+var FB_PIXEL_ID = '691714470224317';
+
 window.dataLayer = window.dataLayer || [];
 function gtag() { dataLayer.push(arguments); }
+window.gtag = gtag;
+
+// Consent Mode: default denied. GA4 loads (via the gtag.js tag in index.html) but
+// stays cookieless / identifier-free until consent is granted — matching the
+// marketing site so an EU/UK/CA visitor who clicks through is NOT cookie-tracked
+// on this, the most sensitive page, without consent.
+gtag('consent', 'default', {
+  ad_storage: 'denied', ad_user_data: 'denied',
+  ad_personalization: 'denied', analytics_storage: 'denied'
+});
 gtag('js', new Date());
-gtag('config', 'G-4RW1Q6HN4M');
+// Cross-domain linker so the visitor keeps one client_id across the handoff from
+// jaypbhakta.com. Config runs now (Consent Mode gates storage).
+gtag('config', GA_ID, {
+  linker: { domains: ['jaypbhakta.com', 'deepwork.outsmartthesystem.org'] }
+});
+
+// ── Meta Pixel (loads only after consent) — fires the real Lead at interview_start ──
+var pixelLoaded = false;
+function loadPixel() {
+  if (pixelLoaded || !FB_PIXEL_ID) return; pixelLoaded = true;
+  !function (f, b, e, v, n, t, s) {
+    if (f.fbq) return; n = f.fbq = function () { n.callMethod ?
+      n.callMethod.apply(n, arguments) : n.queue.push(arguments); };
+    if (!f._fbq) f._fbq = n; n.push = n; n.loaded = !0; n.version = '2.0';
+    n.queue = []; t = b.createElement(e); t.async = !0; t.src = v;
+    s = b.getElementsByTagName(e)[0]; s.parentNode.insertBefore(t, s);
+  }(window, document, 'script', 'https://connect.facebook.net/en_US/fbevents.js');
+  window.fbq('init', FB_PIXEL_ID);
+  window.fbq('track', 'PageView');
+}
+
+// ── Consent decision: reuse the marketing site's edge /geo (same visitor region) ──
+var consentGranted = false;
+function grantConsent() {
+  if (consentGranted) return; consentGranted = true;
+  gtag('consent', 'update', {
+    ad_storage: 'granted', ad_user_data: 'granted',
+    ad_personalization: 'granted', analytics_storage: 'granted'
+  });
+  loadPixel();
+}
+(function decideConsent() {
+  try {
+    var override = new URLSearchParams(window.location.search).get('ots_geo');
+    if (override === 'none') return grantConsent();
+    if (override === 'banner') return; // stay cookieless (no banner exists here)
+  } catch (e) {}
+  // No banner on this app: in banner regions we simply stay in cookieless Consent
+  // Mode; everywhere else we grant so Pixel + full GA fire. /geo is on the marketing
+  // domain (ACAO:* + same visitor), so this cross-origin read decides the region.
+  fetch('https://www.jaypbhakta.com/geo', { cache: 'no-store' })
+    .then(function (r) { return r.json(); })
+    .then(function (g) { if (!(g && g.consentRequired)) grantConsent(); })
+    .catch(function () { /* fail closed: stay cookieless */ });
+})();
 
 // ── Attribution capture (UTMs + Builder-funnel params) ───────────────────────
 // GA4 already attributes the automatic page_view to the session's
@@ -74,8 +131,9 @@ window.otsTrack = function (name, params) {
 document.addEventListener('click', function (e) {
   try {
     var a = (e.target && e.target.closest) ? e.target.closest('a[href]') : null;
-    if (a && /calendar\.app\.google|calendly\.com/i.test(a.href)) {
+    if (a && /calendar\.google\.com\/(calendar\/)?appointments|calendar\.app\.google|calendly\.com/i.test(a.href)) {
       window.otsTrack('cta_click_blueprint_review', { cta_position: 'blueprint' });
+      if (window.fbq) window.fbq('track', 'Schedule');
     }
   } catch (err) { /* never break the interview */ }
 }, true);
