@@ -17,6 +17,26 @@ const conversationHistory = [];
 window.blueprintDelivered = false;
 window.transcriptSent = false; // guards against double-sends if the wrapper retries
 
+// Personalize the intake with the parent's Builder Gap Check result (carried from
+// the marketing quiz via analytics.js -> window.OTS_CARRY), so the interview feels
+// like a continuation of the quiz rather than a cold restart.
+(function showBuilderGap() {
+  try {
+    var carry = (window.OTS_CARRY && window.OTS_CARRY.builder_gap) ? window.OTS_CARRY : JSON.parse(sessionStorage.getItem('ots_carry') || '{}');
+    var LABELS = {
+      protection_gap: 'Protection Gap', approval_gap: 'Approval Gap',
+      follow_through_gap: 'Follow-Through Gap', money_ownership_gap: 'Money Ownership Gap',
+      risk_tolerance_gap: 'Risk Tolerance Gap'
+    };
+    var label = LABELS[carry && carry.builder_gap];
+    var el = document.getElementById('builderGapNote');
+    if (el && label) {
+      el.textContent = 'Your Builder Gap result: ' + label + ' — this interview is your next step.';
+      el.hidden = false;
+    }
+  } catch (e) {}
+})();
+
 // ─────────────────────────────────────────────────────────────────────────────
 // FEEDBACK & PATTERN CAPTURE (wrapper-level state tracking)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -553,6 +573,26 @@ function renderAssistantMessage(text) {
     tempDiv.innerHTML = sanitizedHTML;
     window.blueprintText = blueprintToStructuredText(tempDiv);
 
+    // Fallback booking CTA: if the model's Blueprint didn't include a working
+    // calendar link (or the sanitizer dropped it), the funnel would dead-end at
+    // the exact step that converts a lead to a client. Append a UI-owned button
+    // so there is ALWAYS a way to book the Blueprint review call with Jay.
+    try {
+      var BOOKING_URL = 'https://calendar.google.com/appointments/schedules/AcZssZ3w2__BFda2Wy_DjGiesLbuMaJkAA7goS68bAOMdMcH3RwTAvAR9cj4J-JnHVtenXdtcIZ3Vrd4';
+      var hasBooking = /calendar\.google\.com\/(calendar\/)?appointments|calendar\.app\.google|calendly\.com/i.test(sanitizedHTML);
+      if (!hasBooking) {
+        var cta = document.createElement('div');
+        cta.style.cssText = 'animation: fadeUp 0.5s ease forwards; opacity: 0; text-align:center; margin:8px auto 4px; max-width:640px;';
+        var a = document.createElement('a');
+        a.href = BOOKING_URL;
+        a.target = '_blank'; a.rel = 'noopener';
+        a.textContent = 'Book your private Blueprint review call with Jay →';
+        a.style.cssText = 'display:inline-block;padding:15px 30px;border-radius:100px;background:#4ade80;color:#06210f;font-weight:700;text-decoration:none;font-size:15px;';
+        cta.appendChild(a);
+        messages.appendChild(cta);
+      }
+    } catch (e) {}
+
   } else {
     // Regular assistant messages are plain text. Render with textContent
     // and proper <br> elements — never innerHTML.
@@ -651,11 +691,21 @@ function getCapturedUtm() {
   } catch (e) { return {}; }
 }
 
+function getCapturedCarry() {
+  // Builder-funnel params (builder_gap, age_band, entry_hook, ab_hero) captured by
+  // analytics.js at landing — so Jay's CRM lead, email, and Sheets row carry the
+  // parent's quiz result and A/B variant, not just UTMs.
+  try {
+    if (window.OTS_CARRY && Object.keys(window.OTS_CARRY).length) return window.OTS_CARRY;
+    return JSON.parse(sessionStorage.getItem('ots_carry') || '{}');
+  } catch (e) { return {}; }
+}
+
 function sendLeadCapture(name, email) {
-  // Fire-and-forget lead capture at interview START. Sends name + email + the
-  // captured UTMs to /api/lead so parents who abandon mid-interview still reach
-  // the CRM (tagged by campaign). Guarded to fire once; never blocks or breaks
-  // the interview.
+  // Fire-and-forget lead capture at interview START. Sends name + email + captured
+  // UTMs + builder-funnel params to /api/lead so abandoners still reach the CRM
+  // (tagged by campaign + gap). Also stores the returned session token, which the
+  // transcript save later needs to authenticate. Guarded to fire once.
   if (window.leadCaptured) return;
   window.leadCaptured = true;
   try {
@@ -668,42 +718,100 @@ function sendLeadCapture(name, email) {
         parentEmail: email || '',
         sessionId: window.sessionId || '',
         utm: getCapturedUtm(),
+        carry: getCapturedCarry(),
         timestamp: new Date().toISOString(),
       }),
-    }).catch(function () {});
+    }).then(function (r) { return r.json(); })
+      .then(function (d) { if (d && d.t) window.otsToken = d.t; })
+      .catch(function () {});
   } catch (e) { /* lead capture must never break the interview */ }
+  // The real Meta Lead — fired here, at interview start, where an email exists.
+  try { if (window.fbq) window.fbq('track', 'Lead'); } catch (e) {}
+}
+
+function buildSavePayload(partial) {
+  return {
+    sessionId: window.sessionId || '',
+    t: window.otsToken || '',
+    parentName: window.parentName || window.parentFirstName || 'Unknown',
+    parentEmail: window.parentEmail || '',
+    messages: conversationHistory,
+    blueprintText: window.blueprintText || '',
+    blueprintHTML: window.blueprintHTML || '',
+    capturedTier: window.capturedTier || '',
+    capturedPattern: window.capturedPattern || '',
+    feedback: window.capturedFeedback || {},
+    utm: getCapturedUtm(),
+    carry: getCapturedCarry(),
+    partial: !!partial,
+    timestamp: new Date().toISOString(),
+  };
 }
 
 async function saveTranscriptCanonical() {
-  // The ONE transcript save. Fires once, at interview completion. The server
-  // sends the parent their Blueprint, sends Jay the full record + feedback, and
-  // de-dupes by sessionId — so this can't double-write.
+  // The canonical transcript save at interview completion. Retries transient
+  // failures so one network blip at minute 45 doesn't silently lose the Blueprint
+  // email + transcript. The server de-dupes by sessionId, so this can't double-write.
   if (window.transcriptSent) return;
   window.transcriptSent = true; // set before the await so a concurrent call no-ops
+  var payload = buildSavePayload(false);
+  for (var attempt = 0; attempt < 3; attempt++) {
+    try {
+      var resp = await fetch('/api/save-transcript', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (resp && resp.ok) { console.log('Transcript saved (canonical).'); return; }
+    } catch (err) { console.error('Save attempt failed:', err && err.message); }
+    if (attempt < 2) await new Promise(function (r) { setTimeout(r, 900 * (attempt + 1)); });
+  }
+  // All attempts failed — allow a later retry and tell the parent (non-blocking).
+  window.transcriptSent = false;
   try {
-    await fetch('/api/save-transcript', {
+    var msgs = document.getElementById('messages');
+    if (msgs && !document.getElementById('save-retry-note')) {
+      var n = document.createElement('div');
+      n.id = 'save-retry-note';
+      n.setAttribute('role', 'alert');
+      n.style.cssText = 'margin:14px auto;max-width:640px;padding:12px 16px;border:1px solid #c9866c;border-radius:10px;background:#2a1c17;color:#f0e6dc;font-size:14px;';
+      n.innerHTML = 'We could not email your Blueprint just now. <a href="#" id="save-retry-link" style="color:#4ade80;font-weight:600;">Tap here to retry</a> — your Blueprint is safe on this screen.';
+      msgs.appendChild(n);
+      var link = document.getElementById('save-retry-link');
+      if (link) link.addEventListener('click', function (e) { e.preventDefault(); n.remove(); saveTranscriptCanonical(); });
+    }
+  } catch (e) {}
+}
+
+// If the parent leaves right after the Blueprint (the natural exit, before the
+// feedback questions), fire a one-shot partial save via keepalive so Jay still
+// gets the transcript + Blueprint and the parent still gets their email.
+function savePartialOnExit() {
+  if (window.transcriptSent || !window.blueprintDelivered) return;
+  window.transcriptSent = true;
+  try {
+    fetch('/api/save-transcript', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        sessionId: window.sessionId || '',
-        parentName: window.parentName || window.parentFirstName || 'Unknown',
-        parentEmail: window.parentEmail || '',
-        messages: conversationHistory,
-        blueprintText: window.blueprintText || '',
-        blueprintHTML: window.blueprintHTML || '',
-        capturedTier: window.capturedTier || '',
-        capturedPattern: window.capturedPattern || '',
-        feedback: window.capturedFeedback || {},
-        utm: getCapturedUtm(),
-        timestamp: new Date().toISOString()
-      })
-    });
-    console.log('Transcript saved (canonical).');
-  } catch (err) {
-    window.transcriptSent = false; // allow a retry on the parent's next action
-    console.error('Failed to save transcript:', err);
-  }
+      keepalive: true,
+      body: JSON.stringify(buildSavePayload(true)),
+    }).catch(function () {});
+  } catch (e) {}
 }
+window.addEventListener('pagehide', savePartialOnExit);
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'hidden') savePartialOnExit();
+});
+
+// Warn before an in-progress interview is abandoned (zero privacy cost — no data
+// leaves the page). Only while the interview is genuinely underway and unsaved.
+window.addEventListener('beforeunload', function (e) {
+  if (conversationHistory.length > 2 && !window.blueprintDelivered && !window.transcriptSent) {
+    e.preventDefault();
+    e.returnValue = '';
+    return '';
+  }
+});
 
 async function downloadBlueprint() {
   if (!window.blueprintHTML) { alert('Blueprint not yet generated.'); return; }

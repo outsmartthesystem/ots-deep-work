@@ -1,6 +1,7 @@
 const express = require('express');
 const helmet = require('helmet');
 const path = require('path');
+const crypto = require('crypto');
 const nodemailer = require('nodemailer');
 const interview = require('./interview');
 
@@ -23,11 +24,11 @@ app.use(helmet({
       // Google Analytics (gtag.js) is the one allowed external script origin,
       // added for funnel analytics. GA4 sends its hits to google-analytics.com /
       // analytics.google.com, so those are allowed under connect-src below.
-      scriptSrc: ["'self'", "'unsafe-eval'", 'https://www.googletagmanager.com'],
+      scriptSrc: ["'self'", "'unsafe-eval'", 'https://www.googletagmanager.com', 'https://connect.facebook.net'],
       styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
       fontSrc: ["'self'", 'https://fonts.gstatic.com'],
       imgSrc: ["'self'", 'data:', 'https:'],
-      connectSrc: ["'self'", 'https://www.google-analytics.com', 'https://*.google-analytics.com', 'https://*.analytics.google.com', 'https://www.googletagmanager.com'],
+      connectSrc: ["'self'", 'https://www.google-analytics.com', 'https://*.google-analytics.com', 'https://*.analytics.google.com', 'https://www.googletagmanager.com', 'https://connect.facebook.net', 'https://*.facebook.com', 'https://www.jaypbhakta.com'],
       objectSrc: ["'none'"],
       baseUri: ["'self'"],
       frameAncestors: ["'none'"],
@@ -40,10 +41,16 @@ app.use(helmet({
 
 app.use(express.json({ limit: '2mb' }));
 
+// Health check for uptime monitoring / Render health checks.
+app.get('/healthz', (req, res) => {
+  res.json({ ok: true, service: 'ots-deep-work', ts: new Date().toISOString() });
+});
+
 // SECURITY: express.static(__dirname) serves the whole repo, so explicitly
 // block backend source, the prompt files (which contain the entire interview
-// design), manifests, tests, and git internals from public download. shared.js
-// and chat.js are intentionally NOT blocked — the browser needs them.
+// design), manifests, docs, tests, dotfiles, and git internals from public
+// download. shared.js and chat.js are intentionally NOT blocked — the browser
+// needs them.
 app.use((req, res, next) => {
   const p = req.path.toLowerCase();
   if (
@@ -51,6 +58,8 @@ app.use((req, res, next) => {
     p === '/interview.js' ||
     p === '/package.json' ||
     p === '/package-lock.json' ||
+    p.endsWith('.md') ||
+    p.startsWith('/.') ||
     p.startsWith('/prompts') ||
     p.startsWith('/tests') ||
     p.endsWith('.test.js') ||
@@ -115,6 +124,24 @@ const SHEETS_WEBHOOK_URL = process.env.SHEETS_WEBHOOK_URL || '';
 // reach the CRM, tagged by campaign. No-ops if unset.
 const LEAD_WEBHOOK_URL = process.env.LEAD_WEBHOOK_URL || '';
 
+// ─── SESSION TOKEN ──────────────────────────────────────────────────────────
+// A short HMAC bound to the sessionId, issued at /api/lead (interview start) and
+// required by /api/save-transcript. This closes the "unauthenticated email relay"
+// hole: a stranger can no longer POST a forged transcript to email an arbitrary
+// address from our sender. The secret is stable across restarts (derived from an
+// env var already required by the app) so a token issued mid-interview stays valid.
+const SESSION_SECRET = process.env.SESSION_SECRET ||
+  crypto.createHash('sha256').update('ots-session::' + (process.env.ANTHROPIC_API_KEY || 'unset')).digest('hex');
+function sessionToken(sessionId) {
+  if (!sessionId) return '';
+  return crypto.createHmac('sha256', SESSION_SECRET).update(String(sessionId)).digest('hex').slice(0, 40);
+}
+function tokenValid(sessionId, token) {
+  var expected = sessionToken(sessionId);
+  if (!expected || !token || typeof token !== 'string' || token.length !== expected.length) return false;
+  try { return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(token)); } catch (e) { return false; }
+}
+
 // ─── INPUT VALIDATION HELPERS ───────────────────────────────────────────────
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -162,27 +189,45 @@ app.post('/api/chat', async (req, res) => {
       meta: sanitizeMeta(meta),
     });
 
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': process.env.ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01'
-      },
-      body: JSON.stringify(anthropicBody)
-    });
-
-    const data = await response.json();
-    console.log('Model used:', anthropicBody.model, '| Status:', response.status);
+    // The Blueprint turn is the longest / most failure-prone request (6k tokens,
+    // 30-60s). Add a 90s timeout and retry transient overload/5xx twice with
+    // backoff so a single blip doesn't strand a parent at the finish line.
+    let response, data, lastStatus = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 90000);
+      try {
+        response = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': process.env.ANTHROPIC_API_KEY,
+            'anthropic-version': '2023-06-01'
+          },
+          body: JSON.stringify(anthropicBody),
+          signal: controller.signal,
+        });
+      } finally { clearTimeout(timer); }
+      lastStatus = response.status;
+      data = await response.json();
+      // Retry only transient failures (overloaded / 5xx). 4xx and success return now.
+      if (response.ok || (response.status !== 529 && response.status < 500)) break;
+      if (attempt < 2) await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+    }
+    console.log('Model used:', anthropicBody.model, '| Status:', lastStatus);
 
     if (!response.ok) {
-      return res.status(response.status).json(data);
+      // Preserve the error TYPE the client's retry logic keys on (rate_limit_error),
+      // but never leak raw upstream/internal detail to the browser.
+      const type = (data && data.error && data.error.type) || 'api_error';
+      return res.status(response.status).json({ error: { type: type, message: 'The interview service is busy. Please try again in a moment.' } });
     }
 
     res.json(data);
   } catch (error) {
-    console.error('Chat error:', error.message);
-    res.status(500).json({ error: error.message });
+    console.error('Chat error:', error && error.message);
+    const isAbort = error && (error.name === 'AbortError');
+    res.status(isAbort ? 504 : 500).json({ error: { type: isAbort ? 'timeout' : 'server_error', message: 'Something went wrong. Please try again.' } });
   }
 });
 
@@ -238,7 +283,7 @@ function buildParentEmailHTML(parentName, blueprintText) {
       <hr style="border:none;border-top:1px solid #e8dccb;margin:0 0 28px;">
       ${paragraphs}
       <hr style="border:none;border-top:1px solid #e8dccb;margin:32px 0 20px;">
-      <p style="font-size:14px;line-height:1.7;color:#5a5a5a;margin:0;">This is your mirror — not the work itself. Read the section on what your kids are absorbing again tomorrow, and try the first move within seven days. If it's a fit, you'll have the option to book an alignment call with Jay. No pressure.</p>
+      <p style="font-size:14px;line-height:1.7;color:#5a5a5a;margin:0;">This is your mirror — not the work itself. Read the section on what your kids are absorbing again tomorrow, and try the first move within seven days. When you're ready, you can book a private Blueprint review call with Jay to walk through it. No pressure.</p>
     </div>
     <p style="font-family:Arial,sans-serif;text-align:center;font-size:10px;letter-spacing:0.15em;text-transform:uppercase;color:#b0a99c;margin:20px 0 0;">Outsmart the System &mdash; outsmartthesystem.org</p>
   </div>
@@ -248,8 +293,13 @@ function buildParentEmailHTML(parentName, blueprintText) {
 app.post('/api/save-transcript', async (req, res) => {
   const {
     sessionId, parentName, parentEmail, messages,
-    blueprintText, blueprintHTML, capturedTier, capturedPattern, feedback, timestamp, utm,
+    blueprintText, blueprintHTML, capturedTier, capturedPattern, feedback, timestamp, utm, carry, t, partial,
   } = req.body || {};
+
+  // ── AUTH: require the session token issued at /api/lead. Closes the open relay. ──
+  if (!tokenValid(sessionId, t)) {
+    return res.status(403).json({ error: 'invalid or missing session token' });
+  }
 
   // ── Validation (audit HP5): the browser may not save arbitrary payloads. ──
   if (!isValidMessages(messages)) {
@@ -286,6 +336,12 @@ app.post('/api/save-transcript', async (req, res) => {
   const utmSource = capUtm(u.utm_source);
   const utmMedium = capUtm(u.utm_medium);
   const utmCampaign = capUtm(u.utm_campaign);
+  // Builder-funnel carry params (quiz result, teen age, entry hook, hero A/B variant).
+  const c = carry && typeof carry === 'object' ? carry : {};
+  const builderGap = capUtm(c.builder_gap);
+  const ageBand = capUtm(c.age_band);
+  const entryHook = capUtm(c.entry_hook);
+  const abHero = capUtm(c.ab_hero);
   const transcriptFormatted = formatTranscript(messages);
   const results = { parentEmail: false, internalEmail: false, sheets: false };
 
@@ -319,10 +375,14 @@ Pattern Picked: ${capturedPattern || 'Not captured'}
 
 CAMPAIGN ATTRIBUTION
 --------------------
+Builder Gap:  ${builderGap || '—'}
+Teen age:     ${ageBand || '—'}
+Entry hook:   ${entryHook || '—'}
+Hero A/B:     ${abHero || '—'}
 utm_source:   ${utmSource || '—'}
 utm_medium:   ${utmMedium || '—'}
 utm_campaign: ${utmCampaign || '—'}
-
+${partial ? '\n⚠ PARTIAL SAVE — parent left after the Blueprint, before the feedback questions.\n' : ''}
 FEEDBACK SCORES
 ---------------
 F1 (safety, first 2 min): ${fb.F1 || '—'}
@@ -347,7 +407,7 @@ ${transcriptFormatted}
     await transporter.sendMail({
       from: process.env.EMAIL_USER,
       to: process.env.EMAIL_TO || process.env.EMAIL_USER,
-      subject: `OTS Deep Work Transcript — ${parentName || 'Anonymous'} — ${dateStr}`,
+      subject: `${partial ? '[PARTIAL] ' : ''}OTS Deep Work Transcript — ${parentName || 'Anonymous'} — ${dateStr}`,
       text: internalBody,
     });
     results.internalEmail = true;
@@ -369,6 +429,11 @@ ${transcriptFormatted}
           messageCount: assistantTurns,
           blueprintTier: capturedTier || '',
           patternPicked: capturedPattern || '',
+          builderGap: builderGap,
+          ageBand: ageBand,
+          entryHook: entryHook,
+          abHero: abHero,
+          partial: !!partial,
           utmSource: utmSource,
           utmMedium: utmMedium,
           utmCampaign: utmCampaign,
@@ -395,16 +460,20 @@ ${transcriptFormatted}
 // the browser never waits on or surfaces an error. (Rate-limited via /api/.)
 app.post('/api/lead', async (req, res) => {
   try {
-    const { parentName, parentEmail, sessionId, utm, timestamp } = req.body || {};
+    const { parentName, parentEmail, sessionId, utm, carry, timestamp } = req.body || {};
+    // Issue the session token so the browser can authenticate the later transcript save.
+    const token = sessionToken(sessionId);
     const name = typeof parentName === 'string' ? parentName.slice(0, 80) : '';
     const email = typeof parentEmail === 'string' ? parentEmail.slice(0, 200) : '';
-    // Without a plausible email the lead is useless to the CRM — skip quietly.
+    // Without a plausible email the lead is useless to the CRM — skip the webhook,
+    // but still hand back the token (the interview / save still needs to work).
     if (!email || !EMAIL_RE.test(email)) {
-      return res.json({ ok: false, skipped: 'invalid_email' });
+      return res.json({ ok: false, skipped: 'invalid_email', t: token });
     }
     if (LEAD_WEBHOOK_URL) {
       const u = utm && typeof utm === 'object' ? utm : {};
-      const capUtm = (v) => (typeof v === 'string' ? v.slice(0, 200) : '');
+      const c = carry && typeof carry === 'object' ? carry : {};
+      const cap = (v) => (typeof v === 'string' ? v.slice(0, 200) : '');
       // Not awaited: respond immediately; the persistent Node process finishes
       // the webhook call after the response is sent.
       fetch(LEAD_WEBHOOK_URL, {
@@ -415,15 +484,19 @@ app.post('/api/lead', async (req, res) => {
           parentName: name || 'Unknown',
           parentEmail: email,
           sessionId: typeof sessionId === 'string' ? sessionId.slice(0, 100) : '',
-          utmSource: capUtm(u.utm_source),
-          utmMedium: capUtm(u.utm_medium),
-          utmCampaign: capUtm(u.utm_campaign),
+          builderGap: cap(c.builder_gap),
+          ageBand: cap(c.age_band),
+          entryHook: cap(c.entry_hook),
+          abHero: cap(c.ab_hero),
+          utmSource: cap(u.utm_source),
+          utmMedium: cap(u.utm_medium),
+          utmCampaign: cap(u.utm_campaign),
           timestamp: typeof timestamp === 'string' ? timestamp.slice(0, 40) : new Date().toISOString(),
         }),
       }).then(() => console.log('Lead webhook sent for:', email))
         .catch((err) => console.error('Lead webhook error:', err.message));
     }
-    return res.json({ ok: true });
+    return res.json({ ok: true, t: token });
   } catch (err) {
     console.error('Lead error:', err.message);
     return res.json({ ok: false });
@@ -453,6 +526,7 @@ app.get('/api/test-save', async (req, res) => {
       feedback: { F1: '9', F2: '8', F3: '9', F4: '7', F5: 'The childhood room moment.', F6: 'Nothing felt off.' },
       timestamp: new Date().toISOString(),
     };
+    testPayload.t = sessionToken(testPayload.sessionId);
 
     const baseUrl = 'http://localhost:' + (process.env.PORT || 3000);
     const response = await fetch(baseUrl + '/api/save-transcript', {
