@@ -131,7 +131,7 @@ window.otsTrack = function (name, params) {
 document.addEventListener('click', function (e) {
   try {
     var a = (e.target && e.target.closest) ? e.target.closest('a[href]') : null;
-    if (a && /calendar\.google\.com\/(calendar\/)?appointments|calendar\.app\.google|calendly\.com/i.test(a.href)) {
+    if (a && /api\.leadconnectorhq\.com\/widget\/booking|calendar\.google\.com\/(calendar\/)?appointments|calendar\.app\.google|calendly\.com/i.test(a.href)) {
       window.otsTrack('cta_click_blueprint_review', { cta_position: 'blueprint' });
       if (window.fbq) window.fbq('track', 'Schedule');
     }

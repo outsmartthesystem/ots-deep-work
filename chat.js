@@ -578,8 +578,8 @@ function renderAssistantMessage(text) {
     // the exact step that converts a lead to a client. Append a UI-owned button
     // so there is ALWAYS a way to book the Blueprint review call with Jay.
     try {
-      var BOOKING_URL = 'https://calendar.google.com/appointments/schedules/AcZssZ3w2__BFda2Wy_DjGiesLbuMaJkAA7goS68bAOMdMcH3RwTAvAR9cj4J-JnHVtenXdtcIZ3Vrd4';
-      var hasBooking = /calendar\.google\.com\/(calendar\/)?appointments|calendar\.app\.google|calendly\.com/i.test(sanitizedHTML);
+      var BOOKING_URL = 'https://api.leadconnectorhq.com/widget/booking/PijSBuD8b6Vhs06Q3WXl';
+      var hasBooking = /api\.leadconnectorhq\.com\/widget\/booking|calendar\.google\.com\/(calendar\/)?appointments|calendar\.app\.google|calendly\.com/i.test(sanitizedHTML);
       if (!hasBooking) {
         var cta = document.createElement('div');
         cta.style.cssText = 'animation: fadeUp 0.5s ease forwards; opacity: 0; text-align:center; margin:8px auto 4px; max-width:640px;';

@@ -698,7 +698,7 @@ Italic sub-labels: <p class="blueprint-body"><em>[Label]</em> [text continues]</
 Parent quotes: <div class="blueprint-quote">[exact verbatim quote]</div>
 Cry moment quote (only used in Tier 1 and sometimes Tier 2): <div class="blueprint-cry-quote">[the truest sentence]</div>
 Signature line: <p class="blueprint-signature">I am the one who [their Q21 words].</p>
-CTA block: <div class="blueprint-cta"><p class="blueprint-cta-heading">Your Next Step</p><p class="blueprint-body">[close script text, with calendar link as: <a href="https://calendar.google.com/appointments/schedules/AcZssZ3w2__BFda2Wy_DjGiesLbuMaJkAA7goS68bAOMdMcH3RwTAvAR9cj4J-JnHVtenXdtcIZ3Vrd4">Book your call here</a>]</p></div>
+CTA block: <div class="blueprint-cta"><p class="blueprint-cta-heading">Your Next Step</p><p class="blueprint-body">[close script text, with calendar link as: <a href="https://api.leadconnectorhq.com/widget/booking/PijSBuD8b6Vhs06Q3WXl">Book your call here</a>]</p></div>
 End with exactly: <button class="download-btn" onclick="downloadBlueprint()">Download Your Blueprint as PDF</button></div>
 
 Include AT LEAST 4 verbatim quotes from the parent in Tier 1 Blueprints, AT LEAST 2 in Tier 2, AT LEAST 1 in Tier 3. Their words are the mirror.
@@ -1037,7 +1037,7 @@ Output this close after the cry moment quote (or after the 90-day path section i
 
 <p class="blueprint-body">The next step, if you decide it is for you, is a 45-minute Family Money Story Blueprint Review Call with Jay Bhakta. No pitch on the call. Jay will read your cry sentence back to you. He will ask what you have noticed since this interview. Then he will walk you through the actual moves — not the types — that match your specific pattern.</p>
 
-<p class="blueprint-body"><a href="https://calendar.google.com/appointments/schedules/AcZssZ3w2__BFda2Wy_DjGiesLbuMaJkAA7goS68bAOMdMcH3RwTAvAR9cj4J-JnHVtenXdtcIZ3Vrd4">Book a time here when you decide</a></p>
+<p class="blueprint-body"><a href="https://api.leadconnectorhq.com/widget/booking/PijSBuD8b6Vhs06Q3WXl">Book a time here when you decide</a></p>
 
 <p class="blueprint-body">If for any reason that link doesn't work, reply READY to the email Jay sent you and he will send you a backup option.</p>
 
