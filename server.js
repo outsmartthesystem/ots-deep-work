@@ -46,6 +46,18 @@ app.get('/healthz', (req, res) => {
   res.json({ ok: true, service: 'ots-deep-work', ts: new Date().toISOString() });
 });
 
+// ── Interview retired → redirect to the paid Family Money Diagnostic ──
+// The free Family Money Story Interview has been replaced by the paid diagnostic
+// at jaypbhakta.com/diagnostic. Send all page traffic there so old links,
+// bookmarks, nurture emails, and the already-distributed primer PDF land on the
+// live offer. Health checks and API calls (for any in-flight session) pass through.
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const p = req.path.toLowerCase();
+  if (p === '/healthz' || p.startsWith('/api/')) return next();
+  return res.redirect(301, 'https://www.jaypbhakta.com/diagnostic');
+});
+
 // SECURITY: express.static(__dirname) serves the whole repo, so explicitly
 // block backend source, the prompt files (which contain the entire interview
 // design), manifests, docs, tests, dotfiles, and git internals from public
