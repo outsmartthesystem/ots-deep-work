@@ -46,16 +46,21 @@ app.get('/healthz', (req, res) => {
   res.json({ ok: true, service: 'ots-deep-work', ts: new Date().toISOString() });
 });
 
-// ── Interview retired → redirect to the paid Family Money Diagnostic ──
-// The free Family Money Story Interview has been replaced by the paid diagnostic
-// at jaypbhakta.com/diagnostic. Send all page traffic there so old links,
-// bookmarks, nurture emails, and the already-distributed primer PDF land on the
-// live offer. Health checks and API calls (for any in-flight session) pass through.
+// ── Interview retired → redirect to the homepage ──
+// History: the free Family Money Story Interview was retired 2026-07-05 and this
+// redirect pointed at the paid /diagnostic. That offer was itself retired
+// 2026-07-10 (see offer.md), and /diagnostic now 301s to the homepage, so this
+// was sending old traffic through a two-hop chain into a dead offer. Google kept
+// serving the retired diagnostic's title and description for this subdomain as a
+// result. Target is now the homepage directly: one hop, and the three-door hub is
+// the right landing for mixed legacy traffic from old links, bookmarks, nurture
+// emails, and the already-distributed primer PDF.
+// Health checks and API calls (for any in-flight session) pass through.
 app.use((req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return next();
   const p = req.path.toLowerCase();
   if (p === '/healthz' || p.startsWith('/api/')) return next();
-  return res.redirect(301, 'https://www.jaypbhakta.com/diagnostic');
+  return res.redirect(301, 'https://www.jaypbhakta.com/');
 });
 
 // SECURITY: express.static(__dirname) serves the whole repo, so explicitly
